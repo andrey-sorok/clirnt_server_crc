@@ -17,9 +17,9 @@ using namespace std;
 
 int main(int argc, char *argv[])
 {
-	int ss = 0;
 	if(sizeof(*argv) == 5){
-		ss =  std::stoi(argv[5]);
+		int ss =  std::stoi(argv[5]);
+        printf("%d\n", ss);
 	}
 	if (argc < 2) {
         cerr << "Usage:\n"
