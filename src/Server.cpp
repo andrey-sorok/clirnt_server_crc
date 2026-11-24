@@ -9,6 +9,7 @@
 
 #include "Server.h"
 #include "TlsTransport.h"
+#include "TCPTransport.h"
 #include "FileReceiver.h"
 
 #include <PKIManager.h>
@@ -23,7 +24,7 @@ constexpr const char* kServerKey   = "pki/server/server.key";
 
 } // namespace
 
-int app::runServer(uint64_t port)
+int app::runServer(uint64_t port, bool is_ssl)
 {
     int srvSock = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srvSock < 0) {
@@ -51,38 +52,42 @@ int app::runServer(uint64_t port)
         return 1;
     }
 
-    // Доверенный CA + CRL для проверки сертификата клиента.
-    PKIManager pki;
-    if (!pki.load_ca(kCaPath)) {
-        std::cerr << "[server] failed to load CA: " << kCaPath << '\n';
-        ::close(srvSock);
-        return 1;
-    }
-    if (!pki.load_crl(kCrlPath)) {
-        std::cerr << "[server] WARN: failed to load CRL (revocation check disabled)\n";
-    }
+    SSLCTXPtr ctx;
+    if(is_ssl){
+        // Доверенный CA + CRL для проверки сертификата клиента.
+        PKIManager pki;
+        if (!pki.load_ca(kCaPath)) {
+            std::cerr << "[server] failed to load CA: " << kCaPath << '\n';
+            ::close(srvSock);
+            return 1;
+        }
+        if (!pki.load_crl(kCrlPath)) {
+            std::cerr << "[server] WARN: failed to load CRL (revocation check disabled)\n";
+        }
 
-    // Собственный сертификат и ключ сервера.
-    if (!pki.load_cert(kServerCert) || !pki.load_key(kServerKey)) {
-        std::cerr << "[server] failed to load server certificate/key\n";
-        ::close(srvSock);
-        return 1;
-    }
-    if (!pki.validate_pair()) {
-        std::cerr << "[server] server certificate/key mismatch\n";
-        ::close(srvSock);
-        return 1;
-    }
+        // Собственный сертификат и ключ сервера.
+        if (!pki.load_cert(kServerCert) || !pki.load_key(kServerKey)) {
+            std::cerr << "[server] failed to load server certificate/key\n";
+            ::close(srvSock);
+            return 1;
+        }
+        if (!pki.validate_pair()) {
+            std::cerr << "[server] server certificate/key mismatch\n";
+            ::close(srvSock);
+            return 1;
+        }
 
-    // require_mtls=true: требуем и проверяем сертификат клиента.
-    auto ctx = TlsContextBuilder::build_context(pki, /*is_server=*/true, /*require_mtls=*/true);
-    if (!ctx) {
-        std::cerr << "[server] failed to build TLS context\n";
-        ::close(srvSock);
-        return 1;
-    }
+        // require_mtls=true: требуем и проверяем сертификат клиента.
+        ctx = TlsContextBuilder::build_context(pki, /*is_server=*/true, /*require_mtls=*/true);
+        if (!ctx) {
+            std::cerr << "[server] failed to build TLS context\n";
+            ::close(srvSock);
+            return 1;
+        }
 
-    std::cout << "[server] listening on port " << port << " (mTLS)\n";
+        std::cout << "[server] listening on port " << port << " (mTLS)\n";
+    } else
+        std::cout << "[server] listening on port " << port << "\n";
 
     while (true) {
         sockaddr_in addrSrv{};
@@ -96,18 +101,26 @@ int app::runServer(uint64_t port)
             continue;
         }
 
-        std::thread([sfd, rawCtx = ctx.get()] {
-            TlsTransport tr(rawCtx, sfd, /*is_server=*/true);
-            if (!tr.handshake()) {
-                std::cerr << "[server] TLS handshake / client certificate verification failed\n";
-                return;
-            }
+        if(is_ssl){
+            std::thread([sfd, rawCtx = ctx.get()] {
+                TlsTransport tr(rawCtx, sfd, /*is_server=*/true);
+                if (!tr.handshake()) {
+                    std::cerr << "[server] TLS handshake / client certificate verification failed\n";
+                    return;
+                }
 
-            std::cout << "[server] TLS handshake OK, client certificate verified\n";
+                std::cout << "[server] TLS handshake OK, client certificate verified\n";
 
-            FileReceiver fReceiver(tr, std::string("./"));
-            fReceiver.run();
-        }).detach();
+                FileReceiver fReceiver(tr, std::string("./"));
+                fReceiver.run();
+            }).detach();
+        } else{
+            std::thread([&, sfd]{
+                TCPTransport tr(sfd);       
+                FileReceiver fReceiver(tr, std::string("./"));
+                fReceiver.run();
+            }).detach();
+        }
     }
 
     ::close(srvSock);
